@@ -7,7 +7,7 @@
 /app/build/
 /captures/
 *.apk
-!PulsCen-*.apk
+*.class
 keystore.properties
 *.jks
 *.keystore
