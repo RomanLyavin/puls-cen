@@ -63,6 +63,7 @@ fun AuthScreen(vm: AppViewModel) {
     var password by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
+    val emailAuthConfigured = vm.emailAuthConfigured
 
     Box(
         modifier = Modifier
@@ -155,7 +156,7 @@ fun AuthScreen(vm: AppViewModel) {
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it; vm.clearAuthError() },
-                        label = { Text("Пароль") },
+                        label = { Text(if (mode == 1) "Пароль (минимум 8 символов)" else "Пароль") },
                         singleLine = true,
                         visualTransformation = if (showPassword) {
                             VisualTransformation.None
@@ -223,9 +224,12 @@ fun AuthScreen(vm: AppViewModel) {
                     Text(
                         if (mode == 0) {
                             "Нет аккаунта? Вкладка «Регистрация»."
+                        } else if (emailAuthConfigured) {
+                            "После регистрации на почту придёт код подтверждения. " +
+                                "Пароль — ключ шифрования, восстановить его нельзя."
                         } else {
-                            "После регистрации код подтверждения появится на экране. " +
-                                "Письмо не отправляется — это демонстрационный режим почты."
+                            "Почта ещё не подключена в этой сборке: используется локальный " +
+                                "режим подтверждения, синхронизация недоступна."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -269,7 +273,10 @@ fun VerifyScreen(vm: AppViewModel) {
     val pending by vm.pending.collectAsStateWithLifecycle()
     val loading by vm.authLoading.collectAsStateWithLifecycle()
     val error by vm.authError.collectAsStateWithLifecycle()
+    val notice by vm.verifyNotice.collectAsStateWithLifecycle()
     var code by remember { mutableStateOf("") }
+    val viaEmail = pending?.viaEmail == true
+    val demoCode = pending?.code.orEmpty().takeIf { it.isNotBlank() }
 
     Column(
         modifier = Modifier
@@ -291,39 +298,47 @@ fun VerifyScreen(vm: AppViewModel) {
         Text("Подтвердите email", style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.height(6.dp))
         Text(
-            "Код для ${pending?.email ?: "вашей почты"} действует 15 минут.",
+            if (viaEmail) {
+                "Мы отправили код подтверждения на ${pending?.email ?: "вашу почту"}. " +
+                    "Введите его ниже. Открывайте письмо на этом же телефоне. " +
+                    "Если в письме только ссылка без кода — отправка кодов ещё не настроена."
+            } else {
+                "Почта не подключена — код подтверждения показан на экране " +
+                    "(локальный режим) и действует 15 минут."
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(20.dp))
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    "Демо-режим",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    pending?.code ?: "------",
-                    style = MaterialTheme.typography.headlineMedium,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Письмо не отправляется: почтовый сервер не подключён. " +
-                        "Код показан здесь, чтобы завершить регистрацию.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                )
+        if (demoCode != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        "Локальный режим",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        demoCode,
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Письмо не отправляется, пока почтовый сервис не настроен в сборке.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                    )
+                }
             }
+            Spacer(Modifier.height(18.dp))
         }
-        Spacer(Modifier.height(18.dp))
         OutlinedTextField(
             value = code,
             onValueChange = {
@@ -338,7 +353,14 @@ fun VerifyScreen(vm: AppViewModel) {
             ),
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(8.dp))
+        notice?.takeIf { it.isNotBlank() }?.let { noticeText ->
+            Text(
+                noticeText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         ErrorText(error)
         Spacer(Modifier.height(16.dp))
         Button(
@@ -359,8 +381,8 @@ fun VerifyScreen(vm: AppViewModel) {
             }
         }
         Spacer(Modifier.height(8.dp))
-        TextButton(onClick = { vm.resendCode() }, modifier = Modifier.fillMaxWidth()) {
-            Text("Отправить новый код")
+        TextButton(onClick = { vm.resendCode() }, enabled = !loading, modifier = Modifier.fillMaxWidth()) {
+            Text(if (viaEmail) "Отправить код ещё раз" else "Сгенерировать новый код")
         }
         TextButton(onClick = { vm.cancelVerification() }, modifier = Modifier.fillMaxWidth()) {
             Text("Отмена")

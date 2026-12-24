@@ -1,8 +1,12 @@
 package com.pulscen.app.data
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.Base64
 
 data class Session(
@@ -10,99 +14,124 @@ data class Session(
     val uid: String,
     val key: ByteArray,
     val salt: String,
-    val iterations: Int
-) {
-    fun keyBase64(): String = Base64.getEncoder().encodeToString(key)
-}
+    val iterations: Int,
+    val format: String = CryptoBox.FORMAT
+)
 
 class AppRepository(private val store: AccountStore) {
+    private val mutex = Mutex()
     private val _bundle = MutableStateFlow<UserBundle?>(null)
     val bundle: StateFlow<UserBundle?> = _bundle.asStateFlow()
 
+    @Volatile
     private var currentSession: Session? = null
     val session: Session? get() = currentSession
 
-    fun hasSession(): Boolean = currentSession != null
-
-    fun openSession(session: Session, bundle: UserBundle) {
+    suspend fun openSession(session: Session, bundle: UserBundle) = mutex.withLock {
         currentSession = session
         _bundle.value = bundle
-        store.saveLocalAccount(
-            LocalAccount(session.email, session.uid, session.salt, session.iterations)
-        )
-        store.saveSessionKey(session.key)
-        persist()
+        withContext(Dispatchers.IO) {
+            store.saveLocalAccount(
+                LocalAccount(
+                    email = session.email,
+                    uid = session.uid,
+                    salt = session.salt,
+                    iterations = session.iterations,
+                    format = session.format
+                )
+            )
+            store.saveSessionKey(session.key)
+        }
+        persistLocked()
     }
 
-    fun restoreSession(): Boolean {
-        val account = store.localAccount() ?: return false
-        val key = store.sessionKey() ?: return false
-        val envelope = store.readEnvelope() ?: return false
-        val text = CryptoBox.decrypt(envelope, key) ?: return false
-        val bundle = UserBundle.fromJson(text) ?: return false
-        if (bundle.email != account.email) return false
-        currentSession = Session(account.email, account.uid, key, account.salt, account.iterations)
-        _bundle.value = bundle
-        return true
+    suspend fun restoreSession(): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val account = store.localAccount() ?: return@withLock false
+            val key = store.sessionKey() ?: return@withLock false
+            val envelope = store.readEnvelope() ?: return@withLock false
+            val text = CryptoBox.decrypt(envelope, key) ?: return@withLock false
+            val bundle = UserBundle.fromJson(text) ?: return@withLock false
+            if (bundle.email != account.email) return@withLock false
+            currentSession = Session(
+                email = account.email,
+                uid = account.uid,
+                key = key,
+                salt = account.salt,
+                iterations = account.iterations,
+                format = account.format
+            )
+            _bundle.value = bundle
+            true
+        }
     }
 
-    fun update(transform: (UserBundle) -> UserBundle): UserBundle? {
-        val current = _bundle.value ?: return null
+    suspend fun update(transform: (UserBundle) -> UserBundle): UserBundle? = mutex.withLock {
+        val current = _bundle.value ?: return@withLock null
         val updated = transform(current).touch()
         _bundle.value = updated
-        persist()
-        return updated
+        persistLocked()
+        updated
     }
 
     /** Заменяет локальную копию расшифрованным удалённым бандлом. */
-    fun replaceBundle(bundle: UserBundle, envelopeBytes: ByteArray? = null) {
+    suspend fun replaceBundle(bundle: UserBundle, envelopeBytes: ByteArray? = null) = mutex.withLock {
         _bundle.value = bundle
         if (envelopeBytes != null) {
-            store.writeEnvelope(envelopeBytes)
+            withContext(Dispatchers.IO) { store.writeEnvelope(envelopeBytes) }
         } else {
-            persist()
+            persistLocked()
         }
     }
 
     /** Сохраняет текущий бандл и возвращает свежий шифрованный файл. */
-    fun persist(): ByteArray? {
+    suspend fun persist(): ByteArray? = mutex.withLock { persistLocked() }
+
+    private suspend fun persistLocked(): ByteArray? {
         val session = currentSession ?: return null
         val bundle = _bundle.value ?: return null
-        val bytes = CryptoBox.encrypt(
-            bundle.toJson().toString(),
-            session.key,
-            session.salt,
-            session.iterations
-        )
-        store.writeEnvelope(bytes)
+        val bytes = withContext(Dispatchers.Default) {
+            CryptoBox.encrypt(
+                plain = bundle.toJson().toString(),
+                key = session.key,
+                saltB64 = session.salt,
+                iterations = session.iterations,
+                format = session.format
+            )
+        }
+        withContext(Dispatchers.IO) { store.writeEnvelope(bytes) }
         return bytes
     }
 
-    fun encryptedBytes(): ByteArray? {
-        val session = currentSession ?: return null
-        val bundle = _bundle.value ?: return null
-        return CryptoBox.encrypt(
-            bundle.toJson().toString(),
-            session.key,
-            session.salt,
-            session.iterations
-        )
+    suspend fun encryptedBytes(): ByteArray? = mutex.withLock {
+        val session = currentSession ?: return@withLock null
+        val bundle = _bundle.value ?: return@withLock null
+        withContext(Dispatchers.Default) {
+            CryptoBox.encrypt(
+                plain = bundle.toJson().toString(),
+                key = session.key,
+                saltB64 = session.salt,
+                iterations = session.iterations,
+                format = session.format
+            )
+        }
     }
 
-    fun decryptRemote(envelopeBytes: ByteArray): String? {
+    suspend fun decryptRemote(envelopeBytes: ByteArray): String? {
         val session = currentSession ?: return null
-        return CryptoBox.decrypt(envelopeBytes, session.key)
+        return withContext(Dispatchers.Default) { CryptoBox.decrypt(envelopeBytes, session.key) }
     }
 
-    fun closeSession() {
+    suspend fun closeSession() = mutex.withLock {
         currentSession = null
         _bundle.value = null
-        store.clearSessionKey()
+        withContext(Dispatchers.IO) { store.clearSessionKey() }
     }
 
-    fun logout() {
-        closeSession()
-        store.clearAccountData()
+    suspend fun logout() = mutex.withLock {
+        currentSession = null
+        _bundle.value = null
+        withContext(Dispatchers.IO) { store.clearAccountData() }
     }
 
     fun hasLocalData(): Boolean = store.readEnvelope() != null && store.localAccount() != null

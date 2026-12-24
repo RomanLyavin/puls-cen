@@ -6,6 +6,8 @@
   <title>Пульс цен — история цен на ваши товары</title>
   <meta name="description" content="Пульс цен — личный кабинет отслеживания цен. Вход по email и паролю, графики и история изменения цен.">
   <meta name="theme-color" content="#d32f2f">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self' https://raw.githubusercontent.com; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'">
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <link rel="stylesheet" href="assets/styles.css">
 </head>
@@ -86,8 +88,8 @@
         </button>
 
         <p class="fineprint">
-          Регистрация выполняется только в Android-приложении. Пароль — ключ шифрования:
-          восстановить его невозможно, поэтому сохраните его в надёжном месте.
+          Регистрация выполняется в Android-приложении и подтверждается кодом из письма.
+          Пароль — ключ шифрования: восстановить его невозможно, поэтому сохраните его в надёжном месте.
         </p>
       </form>
     </section>
@@ -159,7 +161,7 @@
   <section id="about" class="section card">
     <div class="section-head">
       <h2>О программе</h2>
-      <span class="pill">версия сайта 1.0</span>
+      <span class="pill">версия сайта 1.1</span>
     </div>
     <p>
       «Пульс цен» — приложение для Android и этот сайт. Приложение собирает цены,
@@ -169,7 +171,8 @@
     </p>
     <ul class="about-list">
       <li><strong>Что хранится на GitHub:</strong> один файл <code>bundle.enc</code> —
-        JSON-конверт с солью, IV и шифротекстом (PBKDF2-HMAC-SHA256, 210 000 итераций, AES-256-GCM).</li>
+        JSON-конверт с солью, IV и шифротекстом (PBKDF2-HMAC-SHA256, 600 000 итераций
+        для новых аккаунтов, AES-256-GCM; старые конверты 210 000 итераций поддерживаются).</li>
       <li><strong>Что не хранится:</strong> email в открытом виде, названия товаров, цены,
         история, имя и аватар. Без пароля содержимое не прочитать.</li>
       <li><strong>Пароль:</strong> не отправляется на сервер и не восстанавливается.

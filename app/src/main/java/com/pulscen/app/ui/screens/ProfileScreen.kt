@@ -85,8 +85,7 @@ fun ProfileScreen(vm: AppViewModel) {
     var showAbout by remember { mutableStateOf(false) }
     var showSupport by remember { mutableStateOf(false) }
     var showLogout by remember { mutableStateOf(false) }
-    var showToken by remember { mutableStateOf(false) }
-    var token by remember { mutableStateOf("") }
+    var showChangePassword by remember { mutableStateOf(false) }
     var pendingApk by remember { mutableStateOf<File?>(null) }
     var showInstallPermission by remember { mutableStateOf(false) }
 
@@ -201,6 +200,11 @@ fun ProfileScreen(vm: AppViewModel) {
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Сохранить профиль") }
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { showChangePassword = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Сменить пароль") }
                     }
                 }
 
@@ -267,42 +271,12 @@ fun ProfileScreen(vm: AppViewModel) {
                             }
                         }
                         Spacer(Modifier.height(8.dp))
-                        TextButton(onClick = { showToken = !showToken }) {
-                            Text(
-                                if (showToken) "Скрыть настройки токена"
-                                else "Настройки GitHub-токена"
-                            )
-                        }
-                        if (showToken) {
-                            Text(
-                                if (vm.hasCustomToken) {
-                                    "Используется пользовательский токен."
-                                } else if (vm.tokenConfigured) {
-                                    "Используется встроенный токен приложения."
-                                } else {
-                                    "Токен не настроен — запись в GitHub недоступна."
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            OutlinedTextField(
-                                value = token,
-                                onValueChange = { token = it.trim() },
-                                label = { Text("Fine-grained токен (Contents: Read and write)") },
-                                singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(onClick = {
-                                    vm.saveToken(token)
-                                    token = ""
-                                }) { Text("Сохранить токен") }
-                                TextButton(onClick = { vm.saveToken("") }) { Text("Сбросить") }
-                            }
-                        }
+                        Text(
+                            "Данные хранятся на GitHub только в зашифрованном виде. " +
+                                "Пароль — ключ шифрования: восстановить его невозможно.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
 
@@ -361,6 +335,16 @@ fun ProfileScreen(vm: AppViewModel) {
                 Spacer(Modifier.height(24.dp))
             }
         }
+    }
+
+    if (showChangePassword) {
+        ChangePasswordDialog(
+            onDismiss = { showChangePassword = false },
+            onSave = { current, newPassword, confirm ->
+                showChangePassword = false
+                vm.changePassword(current, newPassword, confirm)
+            }
+        )
     }
 
     if (showAbout) {
@@ -442,6 +426,63 @@ fun ProfileScreen(vm: AppViewModel) {
             }
         )
     }
+}
+
+@Composable
+private fun ChangePasswordDialog(
+    onDismiss: () -> Unit,
+    onSave: (String, String, String) -> Unit
+) {
+    var current by remember { mutableStateOf("") }
+    var next by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Смена пароля") },
+        text = {
+            Column {
+                Text(
+                    "Пароль — ключ шифрования данных. После смены данные будут " +
+                        "перешифрованы новым ключом. Восстановить забытый пароль нельзя.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = current,
+                    onValueChange = { current = it },
+                    label = { Text("Текущий пароль") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = next,
+                    onValueChange = { next = it },
+                    label = { Text("Новый пароль (минимум 8 символов)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = confirm,
+                    onValueChange = { confirm = it },
+                    label = { Text("Повторите новый пароль") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(current, next, confirm) }) { Text("Сменить") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        }
+    )
 }
 
 private fun readAvatarDataUrl(context: Context, uri: Uri): String? = runCatching {

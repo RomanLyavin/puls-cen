@@ -1,4 +1,3 @@
-import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -19,14 +18,14 @@ if (localPropertiesFile.exists()) {
     localPropertiesFile.inputStream().use { localProperties.load(it) }
 }
 
-// Токен маскируется, чтобы GitHub не отозвал его автоматическим сканированием
-// секретов в публичном APK. Это не защита: токен по-прежнему извлекаем.
-val embeddedGitHubToken = localProperties.getProperty("github.token", "")
-val embeddedGitHubTokenB64 = run {
-    val bytes = embeddedGitHubToken.toByteArray(Charsets.UTF_8)
-    val masked = ByteArray(bytes.size) { index -> (bytes[index].toInt() xor 0x5A).toByte() }
-    Base64.getEncoder().encodeToString(masked)
-}
+// Публичные параметры Supabase Auth (publishable key не является секретом).
+// Секретные ключи, service_role и GitHub-токены в приложение не попадают.
+fun buildConfigString(value: String): String =
+    "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+val supabaseUrl = localProperties.getProperty("SUPABASE_URL", "").trim()
+val supabasePublishableKey = localProperties.getProperty("SUPABASE_PUBLISHABLE_KEY", "").trim()
+    .ifBlank { localProperties.getProperty("SUPABASE_ANON_KEY", "").trim() }
 
 android {
     namespace = "com.pulscen.app"
@@ -36,9 +35,10 @@ android {
         applicationId = "com.pulscen.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.4"
-        buildConfigField("String", "GITHUB_TOKEN_B64", "\"$embeddedGitHubTokenB64\"")
+        versionCode = 6
+        versionName = "1.1.0"
+        buildConfigField("String", "SUPABASE_URL", buildConfigString(supabaseUrl))
+        buildConfigField("String", "SUPABASE_PUBLISHABLE_KEY", buildConfigString(supabasePublishableKey))
         buildConfigField("String", "GITHUB_OWNER", "\"RomanLyavin\"")
         buildConfigField("String", "GITHUB_REPO", "\"puls-cen\"")
         resourceConfigurations += listOf("ru")
@@ -57,8 +57,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

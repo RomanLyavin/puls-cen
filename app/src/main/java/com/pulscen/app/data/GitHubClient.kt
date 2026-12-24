@@ -1,16 +1,14 @@
 package com.pulscen.app.data
 
+import com.pulscen.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.Base64
-import java.util.concurrent.TimeUnit
-
-data class RemoteFile(val text: String, val sha: String)
 
 data class RemoteBytes(val bytes: ByteArray, val sha: String)
 
@@ -18,60 +16,40 @@ class GitHubException(message: String) : Exception(message)
 
 class AccountAlreadyExistsException : Exception("Аккаунт уже существует")
 
-private class MissingShaException(message: String) : Exception(message)
-
-internal fun isMissingShaError(code: Int, sha: String?, responseBody: String): Boolean {
-    if (code != 422 || !sha.isNullOrBlank()) return false
-    val detail = runCatching { JSONObject(responseBody).optString("message") }.getOrDefault("")
-    return detail.contains("sha", ignoreCase = true) &&
-        detail.contains("supplied", ignoreCase = true)
-}
-
-class GitHubClient(private val config: GitHubConfig) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
-        .writeTimeout(90, TimeUnit.SECONDS)
-        .build()
-
+/**
+ * Клиент серверной функции Supabase, которая пишет зашифрованные бандлы в
+ * GitHub. Токен GitHub хранится только в секретах Supabase и в APK не попадает.
+ */
+class GitHubClient(private val auth: SupabaseAuth) {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun testConnection(): String = withContext(Dispatchers.IO) {
-        val request = request("repos/${config.owner}/${config.repo}")
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw GitHubException(errorMessage(response.code, body))
-            val json = JSONObject(body)
-            val permissions = json.optJSONObject("permissions")
-            if (permissions != null && permissions.has("push") && !permissions.optBoolean("push")) {
-                throw GitHubException("Токен не имеет права записи в этот репозиторий")
-            }
-            val defaultBranch = json.optString("default_branch", "main")
-            "Подключено: ${json.optString("full_name", "${config.owner}/${config.repo}")}, ветка $defaultBranch"
-        }
-    }
-
-    suspend fun getFile(path: String): RemoteFile? {
-        val remote = getFileBytes(path) ?: return null
-        return RemoteFile(String(remote.bytes, Charsets.UTF_8), remote.sha)
-    }
+    private val endpoint: String
+        get() = BuildConfig.SUPABASE_URL.trimEnd('/') + "/functions/v1/puls-cen-sync"
 
     suspend fun getFileBytes(path: String): RemoteBytes? = withContext(Dispatchers.IO) {
-        val request = request(
-            "repos/${config.owner}/${config.repo}/contents/${encodePath(path)}?ref=${config.normalizedBranch}"
-        )
-        client.newCall(request).execute().use { response ->
-            if (response.code == 404) return@withContext null
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw GitHubException(errorMessage(response.code, body))
-            val json = JSONObject(body)
-            if (json.optString("type") != "file") return@withContext null
-            val content = json.optString("content", "")
-            val decoded = runCatching {
-                Base64.getMimeDecoder().decode(content)
-            }.getOrElse { throw GitHubException("Не удалось прочитать $path из GitHub") }
-            RemoteBytes(decoded, json.optString("sha", ""))
+        ensureConfigured()
+        val encodedPath = URLEncoder.encode(path, "UTF-8")
+        val response = authorizedRequest { token ->
+            Request.Builder()
+                .url("$endpoint?path=$encodedPath")
+                .header("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .get()
+                .build()
         }
+        if (response.code == 404) return@withContext null
+        if (!response.ok) throw GitHubException(errorMessage(response.code, response.body))
+        val json = runCatching { JSONObject(response.body) }.getOrNull()
+            ?: throw GitHubException("Сервис синхронизации вернул некорректный ответ")
+        val content = json.optString("contentBase64")
+        val sha = json.optString("sha")
+        if (content.isBlank() || sha.isBlank()) {
+            throw GitHubException("Сервис синхронизации вернул неполные данные")
+        }
+        val bytes = runCatching { Base64.getDecoder().decode(content) }.getOrNull()
+            ?: throw GitHubException("Не удалось декодировать данные синхронизации")
+        RemoteBytes(bytes, sha)
     }
 
     suspend fun putFile(
@@ -81,108 +59,87 @@ class GitHubClient(private val config: GitHubConfig) {
         sha: String? = null,
         createOnly: Boolean = false
     ): String = withContext(Dispatchers.IO) {
-        if (config.token.isBlank()) {
-            throw GitHubException("Не настроен GitHub-токен. Откройте «Профиль → Синхронизация».")
-        }
-        try {
-            putOnce(path, bytes, message, sha)
-        } catch (missingSha: MissingShaException) {
-            if (createOnly) throw AccountAlreadyExistsException()
-            // Файл уже существует, но мы не знаем его версию. Запрашиваем sha и повторяем один раз.
-            val remoteSha = getFileSha(path)
-                ?: throw GitHubException(
-                    "GitHub: не удалось получить версию файла $path. Повторите синхронизацию."
-                )
-            putOnce(path, bytes, message, remoteSha)
-        }
-    }
-
-    private fun putOnce(
-        path: String,
-        bytes: ByteArray,
-        message: String,
-        sha: String?
-    ): String {
+        ensureConfigured()
         val payload = JSONObject()
-            .put("message", message)
-            .put("content", Base64.getEncoder().encodeToString(bytes))
-            .put("branch", config.normalizedBranch)
+            .put("path", path)
+            .put("contentBase64", Base64.getEncoder().encodeToString(bytes))
+            .put("message", message.take(200))
         if (!sha.isNullOrBlank()) payload.put("sha", sha)
-        val body = payload.toString().toRequestBody(jsonType)
-        val request = Request.Builder()
-            .url("https://api.github.com/repos/${config.owner}/${config.repo}/contents/${encodePath(path)}")
-            .header("Authorization", "Bearer ${config.token}")
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "PulsCen-Android")
-            .put(body)
-            .build()
-        client.newCall(request).execute().use { response ->
-            val responseBody = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                if (isMissingShaError(response.code, sha, responseBody)) {
-                    throw MissingShaException(errorMessage(response.code, responseBody))
-                }
-                throw GitHubException(errorMessage(response.code, responseBody))
+        val bodyText = payload.toString()
+        val response = authorizedRequest { token ->
+            Request.Builder()
+                .url(endpoint)
+                .header("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .put(bodyText.toRequestBody(jsonType))
+                .build()
+        }
+        if (response.ok) {
+            return@withContext runCatching {
+                JSONObject(response.body).optString("sha")
+            }.getOrDefault("")
+        }
+        val error = runCatching { JSONObject(response.body) }.getOrNull()
+        val errorCode = error?.optString("error").orEmpty()
+        val detail = error?.optString("message").orEmpty()
+        if (response.code == 409 || response.code == 422) {
+            if (createOnly && (errorCode == "exists" || detail.contains("существует", ignoreCase = true))) {
+                throw AccountAlreadyExistsException()
             }
-            return runCatching { JSONObject(responseBody).getJSONObject("content").optString("sha", "") }
-                .getOrDefault("")
+            throw GitHubException(
+                "GitHub: конфликт версий файла. Повторите синхронизацию." +
+                    if (detail.isNotBlank()) " $detail" else ""
+            )
+        }
+        throw GitHubException(errorMessage(response.code, response.body))
+    }
+
+    private fun ensureConfigured() {
+        if (!SupabaseAuth.isConfigured) {
+            throw GitHubException(
+                "Синхронизация не настроена в сборке приложения. Обратитесь к разработчику."
+            )
         }
     }
 
-    private suspend fun getFileSha(path: String): String? = withContext(Dispatchers.IO) {
-        val request = request(
-            "repos/${config.owner}/${config.repo}/contents/${encodePath(path)}?ref=${config.normalizedBranch}"
-        )
-        client.newCall(request).execute().use { response ->
-            if (response.code == 404) return@withContext null
-            val body = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw GitHubException(errorMessage(response.code, body))
-            val json = JSONObject(body)
-            if (json.optString("type") != "file") return@withContext null
-            json.optString("sha", "").ifBlank { null }
-        }
+    private data class HttpResult(val code: Int, val body: String) {
+        val ok: Boolean get() = code in 200..299
     }
 
-    suspend fun putText(
-        path: String,
-        text: String,
-        message: String,
-        sha: String? = null,
-        createOnly: Boolean = false
-    ): String = putFile(path, text.toByteArray(Charsets.UTF_8), message, sha, createOnly)
-
-    fun rawUrl(path: String): String =
-        "https://raw.githubusercontent.com/${config.owner}/${config.repo}/${config.normalizedBranch}/${path.trimStart('/')}"
-
-    fun pageUrl(path: String): String = config.pagesUrl + path.trimStart('/')
-
-    private fun request(path: String): Request {
-        val builder = Request.Builder()
-            .url("https://api.github.com/$path")
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "PulsCen-Android")
-            .get()
-        if (config.token.isNotBlank()) {
-            builder.header("Authorization", "Bearer ${config.token}")
+    private suspend fun authorizedRequest(build: (String) -> Request): HttpResult {
+        var token = auth.accessToken()
+            ?: throw GitHubException("Нужно войти в аккаунт, чтобы синхронизировать данные")
+        var result = execute(build(token))
+        if (result.code == 401) {
+            val refreshed = auth.accessToken(forceRefresh = true)
+                ?: throw GitHubException("Сессия истекла. Войдите в аккаунт заново.")
+            token = refreshed
+            result = execute(build(token))
         }
-        return builder.build()
+        return result
     }
 
-    private fun encodePath(path: String): String =
-        path.split("/").joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+    private fun execute(request: Request): HttpResult {
+        HttpClients.api.newCall(request).execute().use { response ->
+            return HttpResult(response.code, response.body?.string().orEmpty())
+        }
+    }
 
     private fun errorMessage(code: Int, body: String): String {
-        val apiMessage = runCatching { JSONObject(body).optString("message") }.getOrDefault("")
-        val detail = apiMessage.ifBlank { body.take(300) }
-        return when {
-            code == 401 -> "GitHub: неверный токен (401)"
-            code == 403 && detail.contains("rate limit", ignoreCase = true) ->
-                "GitHub: превышен лимит запросов, попробуйте позже"
-            code == 404 -> "GitHub: репозиторий или файл не найден (404). Проверьте доступ токена."
-            code == 409 || code == 422 -> "GitHub: конфликт версий файла. Повторите синхронизацию. $detail"
-            else -> "GitHub $code: $detail"
+        val json = runCatching { JSONObject(body) }.getOrNull()
+        val apiMessage = json?.optString("message").orEmpty()
+            .ifBlank { json?.optString("error_description").orEmpty() }
+            .ifBlank { json?.optString("error").orEmpty() }
+        val detail = apiMessage.ifBlank { body.take(200) }
+        return when (code) {
+            401, 403 -> "Нет доступа к синхронизации. Войдите в аккаунт заново."
+            404 -> "Сервис синхронизации не найден (404)."
+            409, 422 -> "GitHub: конфликт версий файла. Повторите синхронизацию."
+            413 -> "Файл данных слишком большой для синхронизации."
+            429 -> "Слишком много запросов. Попробуйте позже."
+            in 500..599 -> "Сервис синхронизации временно недоступен. Попробуйте позже."
+            else -> "Ошибка синхронизации ($code): $detail"
         }
     }
 }

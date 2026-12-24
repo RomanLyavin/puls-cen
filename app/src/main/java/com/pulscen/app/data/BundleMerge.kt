@@ -2,10 +2,13 @@ package com.pulscen.app.data
 
 object BundleMerge {
 
+    private const val DELETED_TTL_HOURS = 180L * 24L
+
     fun merge(local: UserBundle, remote: UserBundle): UserBundle {
         val deleted = (local.deletedIds + remote.deletedIds)
             .groupBy { it.id }
             .map { (id, items) -> items.maxByOrNull { it.at } ?: DeletedProduct(id) }
+            .filterNot { Dates.isOlderThanHours(it.at, DELETED_TTL_HOURS) }
         val deletedIds = deleted.map { it.id }.toSet()
 
         val products = LinkedHashMap<String, Product>()

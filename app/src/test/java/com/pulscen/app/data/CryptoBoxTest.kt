@@ -81,4 +81,28 @@ class CryptoBoxTest {
         assertNull(CryptoBox.decrypt(corrupted.toByteArray(Charsets.UTF_8), key))
         assertNotNull(CryptoBox.parseEnvelope(corrupted.toByteArray(Charsets.UTF_8)))
     }
+
+    @Test
+    fun rejectsExcessiveIterations() {
+        val salt = CryptoBox.newSalt()
+        val key = CryptoBox.deriveKey("pass", salt)
+        val encrypted = CryptoBox.encrypt("hello", key, salt)
+        val envelope = CryptoBox.parseEnvelope(encrypted)!!
+        val tampered = """{"format":"${envelope.format}","kdf":"${CryptoBox.KDF}",""" +
+            """"iterations":5000000,"salt":"${envelope.salt}","iv":"${envelope.iv}","data":"${envelope.data}"}"""
+        assertNull(CryptoBox.parseEnvelope(tampered.toByteArray(Charsets.UTF_8)))
+    }
+
+    @Test
+    fun headerTamperingBreaksDecryption() {
+        val salt = CryptoBox.newSalt()
+        val key = CryptoBox.deriveKey("pass", salt)
+        val encrypted = CryptoBox.encrypt("{\"secret\":true}", key, salt)
+        val envelope = CryptoBox.parseEnvelope(encrypted)!!
+        val tampered = """{"format":"${envelope.format}","kdf":"${CryptoBox.KDF}",""" +
+            """"iterations":${envelope.iterations - 1},"salt":"${envelope.salt}",""" +
+            """"iv":"${envelope.iv}","data":"${envelope.data}"}"""
+        assertNotNull(CryptoBox.parseEnvelope(tampered.toByteArray(Charsets.UTF_8)))
+        assertNull(CryptoBox.decrypt(tampered.toByteArray(Charsets.UTF_8), key))
+    }
 }

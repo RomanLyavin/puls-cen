@@ -17,7 +17,8 @@ data class GitHubRelease(
     val version: String,
     val apkUrl: String?,
     val apkName: String?,
-    val apkSize: Long
+    val apkSize: Long,
+    val apkDigest: String? = null
 )
 
 object GitHubUpdate {
@@ -58,12 +59,18 @@ object GitHubUpdate {
         val apk = best ?: return GitHubRelease(tag, version, null, null, 0L)
         val apiUrl = apk.optString("url").takeIf { it.isNotBlank() }
         val browserUrl = apk.optString("browser_download_url").takeIf { it.isNotBlank() }
+        val digest = apk.optString("digest").trim()
+            .takeIf { it.startsWith("sha256:", ignoreCase = true) }
+            ?.substringAfter(":")
+            ?.trim()
+            ?.takeIf { it.length == 64 && it.all { ch -> ch.isDigit() || ch.lowercaseChar() in 'a'..'f' } }
         return GitHubRelease(
             tag = tag,
             version = version,
             apkUrl = apiUrl ?: browserUrl,
             apkName = apk.optString("name").takeIf { it.isNotBlank() },
-            apkSize = apk.optLong("size", 0L).coerceAtLeast(0L)
+            apkSize = apk.optLong("size", 0L).coerceAtLeast(0L),
+            apkDigest = digest
         )
     }
 
@@ -118,6 +125,7 @@ object GitHubUpdate {
         target: File,
         expectedSize: Long,
         currentVersion: String,
+        expectedSha256: String? = null,
         onProgress: (Int) -> Unit
     ): File {
         if (!url.startsWith("https://", ignoreCase = true)) {
@@ -128,6 +136,7 @@ object GitHubUpdate {
             currentVersion,
             "application/octet-stream"
         )
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
         try {
             val code = connection.responseCode
             if (code != HttpURLConnection.HTTP_OK) {
@@ -136,9 +145,11 @@ object GitHubUpdate {
             val total = connection.contentLengthLong.takeIf { it > 0L }
                 ?: expectedSize
             if (total > MAX_APK_BYTES) throw IOException("APK is too large")
+            if (expectedSize > MAX_APK_BYTES) throw IOException("APK is too large")
 
             target.parentFile?.mkdirs()
             var downloaded = 0L
+            var lastPercent = -1
             connection.inputStream.use { input ->
                 FileOutputStream(target).use { output ->
                     val buffer = ByteArray(64 * 1024)
@@ -149,17 +160,29 @@ object GitHubUpdate {
                         if (downloaded > MAX_APK_BYTES) {
                             throw IOException("APK is too large")
                         }
+                        digest.update(buffer, 0, read)
                         output.write(buffer, 0, read)
                         if (total > 0L) {
                             val percent = ((downloaded * 100L) / total)
                                 .toInt()
                                 .coerceIn(0, 100)
-                            onProgress(percent)
+                            if (percent != lastPercent) {
+                                lastPercent = percent
+                                onProgress(percent)
+                            }
                         }
                     }
                 }
             }
             if (downloaded <= 0L) throw IOException("Downloaded APK is empty")
+            if (expectedSize > 0L && downloaded != expectedSize) {
+                throw IOException("APK size mismatch")
+            }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            val expected = expectedSha256?.trim()?.lowercase()
+            if (!expected.isNullOrBlank() && actualSha != expected) {
+                throw IOException("APK SHA-256 mismatch")
+            }
             return target
         } catch (error: Exception) {
             target.delete()

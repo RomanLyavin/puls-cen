@@ -4,7 +4,8 @@
   const REPO = "RomanLyavin/puls-cen";
   const RAW_BASE = "https://raw.githubusercontent.com/" + REPO + "/main/";
   const REPO_URL = "https://github.com/" + REPO;
-  const FORMAT = "PULS-CEN-1";
+  const FORMAT_V1 = "PULS-CEN-1";
+  const FORMAT_V2 = "PULS-CEN-2";
   const THEME_KEY = "puls-cen-theme";
 
   const state = {
@@ -152,7 +153,7 @@
     } catch (error) {
       throw new Error("Файл аккаунта повреждён: это не JSON-конверт.");
     }
-    if (!envelope || envelope.format !== FORMAT) {
+    if (!envelope || (envelope.format !== FORMAT_V1 && envelope.format !== FORMAT_V2)) {
       throw new Error("Неизвестный формат файла аккаунта.");
     }
     const iterations = Number(envelope.iterations) || 0;
@@ -184,8 +185,18 @@
     );
     let plain;
     try {
+      const algorithm = {
+        name: "AES-GCM",
+        iv: base64ToBytes(envelope.iv),
+        tagLength: 128
+      };
+      if (envelope.format === FORMAT_V2) {
+        algorithm.additionalData = new TextEncoder().encode(
+          envelope.format + "|" + iterations + "|" + envelope.salt
+        );
+      }
       plain = await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: base64ToBytes(envelope.iv), tagLength: 128 },
+        algorithm,
         aesKey,
         base64ToBytes(envelope.data)
       );
@@ -238,6 +249,14 @@
     return normalizeBundle(bundle);
   }
 
+  function compareIso(first, second) {
+    const a = String(first == null ? "" : first);
+    const b = String(second == null ? "" : second);
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+  }
+
   function normalizeBundle(raw) {
     const deleted = new Set(
       (Array.isArray(raw.deleted) ? raw.deleted : [])
@@ -254,7 +273,7 @@
             price: Number(point && point.price)
           }))
           .filter((point) => Number.isFinite(point.price) && point.price > 0)
-          .sort((a, b) => String(a.at).localeCompare(String(b.at)));
+          .sort((a, b) => compareIso(a.at, b.at));
         return {
           id: String(product.id || product.url || Math.random().toString(36)),
           url: String(product.url || ""),
@@ -486,13 +505,13 @@
     } else if (state.sort === "PRICE") {
       sorted.sort((a, b) => (metricsOf(b).current || 0) - (metricsOf(a).current || 0));
     } else if (state.sort === "CHECKED") {
-      sorted.sort((a, b) => String(b.lastCheckedAt).localeCompare(String(a.lastCheckedAt)));
+      sorted.sort((a, b) => compareIso(b.lastCheckedAt, a.lastCheckedAt));
     } else {
       sorted.sort((a, b) => {
         const aChange = Math.abs(metricsOf(a).change || 0);
         const bChange = Math.abs(metricsOf(b).change || 0);
         if (aChange !== bChange) return bChange - aChange;
-        return String(b.lastCheckedAt).localeCompare(String(a.lastCheckedAt));
+        return compareIso(b.lastCheckedAt, a.lastCheckedAt);
       });
     }
     return sorted;
@@ -645,6 +664,8 @@
         setBusy(true);
         try {
           const bundle = await loadAccount(email, password);
+          const passwordField = $("#login-password");
+          if (passwordField) passwordField.value = "";
           showCabinet(bundle);
           showToast("Данные расшифрованы в браузере");
         } catch (error) {

@@ -1,7 +1,6 @@
 package com.pulscen.app.data
 
 import android.content.Context
-import com.pulscen.app.BuildConfig
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
@@ -11,7 +10,8 @@ data class LocalAccount(
     val email: String,
     val uid: String,
     val salt: String,
-    val iterations: Int
+    val iterations: Int,
+    val format: String = CryptoBox.LEGACY_FORMAT
 )
 
 data class PendingRegistration(
@@ -19,20 +19,30 @@ data class PendingRegistration(
     val uid: String,
     val salt: String,
     val iterations: Int,
+    val format: String = CryptoBox.FORMAT,
     val key: ByteArray,
-    val code: String,
-    val expiresAt: String
+    val code: String = "",
+    val expiresAt: String = "",
+    val viaEmail: Boolean = false,
+    val migrateExisting: Boolean = false
 ) {
-    fun isExpired(): Boolean = Dates.parse(expiresAt)?.isBefore(java.time.Instant.now()) ?: true
+    fun isExpired(): Boolean {
+        if (viaEmail) return false
+        val parsed = Dates.parse(expiresAt) ?: return true
+        return parsed.isBefore(java.time.Instant.now())
+    }
 
     fun toJson(): JSONObject = JSONObject()
         .put("email", email)
         .put("uid", uid)
         .put("salt", salt)
         .put("iterations", iterations)
+        .put("format", format)
         .put("keyEnc", TokenVault.encrypt(Base64.getEncoder().encodeToString(key)) ?: "")
         .put("code", code)
         .put("expiresAt", expiresAt)
+        .put("viaEmail", viaEmail)
+        .put("migrateExisting", migrateExisting)
 
     companion object {
         fun fromJson(json: JSONObject): PendingRegistration? = runCatching {
@@ -43,9 +53,13 @@ data class PendingRegistration(
                 uid = json.getString("uid"),
                 salt = json.getString("salt"),
                 iterations = json.optInt("iterations", CryptoBox.ITERATIONS),
+                format = json.optString("format", CryptoBox.LEGACY_FORMAT)
+                    .ifBlank { CryptoBox.LEGACY_FORMAT },
                 key = Base64.getDecoder().decode(keyText),
-                code = json.getString("code"),
-                expiresAt = json.getString("expiresAt")
+                code = json.optString("code", ""),
+                expiresAt = json.optString("expiresAt", ""),
+                viaEmail = json.optBoolean("viaEmail", false),
+                migrateExisting = json.optBoolean("migrateExisting", false)
             )
         }.getOrNull()
     }
@@ -62,7 +76,9 @@ class AccountStore(private val context: Context) {
             email = email,
             uid = uid,
             salt = salt,
-            iterations = prefs.getInt(KEY_ITERATIONS, CryptoBox.ITERATIONS)
+            iterations = prefs.getInt(KEY_ITERATIONS, CryptoBox.LEGACY_ITERATIONS),
+            format = prefs.getString(KEY_FORMAT, CryptoBox.LEGACY_FORMAT)
+                ?.takeIf { it.isNotBlank() } ?: CryptoBox.LEGACY_FORMAT
         )
     }
 
@@ -72,6 +88,7 @@ class AccountStore(private val context: Context) {
             .putString(KEY_UID, account.uid)
             .putString(KEY_SALT, account.salt)
             .putInt(KEY_ITERATIONS, account.iterations)
+            .putString(KEY_FORMAT, account.format)
             .apply()
     }
 
@@ -106,6 +123,22 @@ class AccountStore(private val context: Context) {
         prefs.edit().remove(KEY_PENDING).apply()
     }
 
+    fun supabaseSessionJson(): String? {
+        val encrypted = prefs.getString(KEY_SUPABASE_SESSION, null)?.takeIf { it.isNotBlank() }
+            ?: return null
+        return TokenVault.decrypt(encrypted).takeIf { it.isNotBlank() }
+    }
+
+    fun saveSupabaseSession(json: String) {
+        TokenVault.encrypt(json)?.let {
+            prefs.edit().putString(KEY_SUPABASE_SESSION, it).apply()
+        }
+    }
+
+    fun clearSupabaseSession() {
+        prefs.edit().remove(KEY_SUPABASE_SESSION).apply()
+    }
+
     fun envelopeFile(): File {
         val root = File(context.filesDir, "account").apply { mkdirs() }
         return File(root, "bundle.enc")
@@ -132,13 +165,22 @@ class AccountStore(private val context: Context) {
             .remove(KEY_UID)
             .remove(KEY_SALT)
             .remove(KEY_ITERATIONS)
+            .remove(KEY_FORMAT)
             .remove(KEY_SESSION_KEY)
+            .remove(KEY_SUPABASE_SESSION)
             .remove(KEY_PENDING)
             .remove(KEY_LAST_SYNC)
             .remove(KEY_LAST_MESSAGE)
             .remove(KEY_LAST_SUCCESS)
+            .remove(KEY_FORCE_OVERWRITE)
             .apply()
         envelopeFile().delete()
+    }
+
+    fun forceOverwritePending(): Boolean = prefs.getBoolean(KEY_FORCE_OVERWRITE, false)
+
+    fun setForceOverwritePending(pending: Boolean) {
+        prefs.edit().putBoolean(KEY_FORCE_OVERWRITE, pending).apply()
     }
 
     fun autoSync(): Boolean = prefs.getBoolean(KEY_AUTO_SYNC, true)
@@ -167,12 +209,15 @@ class AccountStore(private val context: Context) {
         private const val KEY_UID = "account_uid"
         private const val KEY_SALT = "account_salt"
         private const val KEY_ITERATIONS = "account_iterations"
+        private const val KEY_FORMAT = "account_format"
         private const val KEY_SESSION_KEY = "session_key_enc"
+        private const val KEY_SUPABASE_SESSION = "supabase_session_enc"
         private const val KEY_PENDING = "pending_registration"
         private const val KEY_AUTO_SYNC = "auto_sync"
         private const val KEY_LAST_SYNC = "last_sync"
         private const val KEY_LAST_MESSAGE = "last_sync_message"
         private const val KEY_LAST_SUCCESS = "last_sync_success"
+        private const val KEY_FORCE_OVERWRITE = "force_overwrite_remote"
     }
 }
 

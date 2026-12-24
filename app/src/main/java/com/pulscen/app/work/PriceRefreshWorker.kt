@@ -20,12 +20,17 @@ class PriceRefreshWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? PulsCenApplication ?: return Result.success()
         val container = app.container
+        if (!container.accountStore.autoSync()) return Result.success()
         if (!container.repository.restoreSession()) return Result.success()
         return try {
-            container.priceRefresher.refreshAll()
-            container.syncManager.push()
+            val summary = container.priceRefresher.refreshAll()
+            if (summary.checked > 0) {
+                container.syncManager.sync()
+            } else {
+                container.syncManager.push()
+            }
             Result.success()
-        } catch (error: Exception) {
+        } catch (_: Exception) {
             Result.retry()
         }
     }

@@ -56,7 +56,7 @@ data class Product(
 ) {
     val currentPrice: Double? get() = prices.lastOrNull()?.price
 
-    val previousPrice: Double? get() = prices.dropLast(1).lastOrNull()?.price
+    val previousPrice: Double? get() = prices.getOrNull(prices.size - 2)?.price
 
     val changeAmount: Double? get() {
         val current = currentPrice ?: return null
@@ -78,12 +78,15 @@ data class Product(
     fun recordPrice(price: Double, at: String = Dates.nowIso()): Product {
         val last = prices.lastOrNull()
         val points = if (last == null || abs(last.price - price) >= 0.005) {
-            prices + PricePoint(at, price)
+            val appended = prices + PricePoint(at, price)
+            val outOfOrder = last != null &&
+                Dates.parse(at)?.isBefore(Dates.parse(last.at)) == true
+            if (outOfOrder) appended.sortedBy { it.at } else appended
         } else {
             prices
         }
         return copy(
-            prices = points.sortedBy { it.at },
+            prices = points,
             lastCheckedAt = at,
             lastError = null
         )

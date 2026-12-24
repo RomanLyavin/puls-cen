@@ -9,10 +9,11 @@ import com.pulscen.app.data.Dates
 import com.pulscen.app.data.DeletedProduct
 import com.pulscen.app.data.FetchedProduct
 import com.pulscen.app.data.Marketplace
-import com.pulscen.app.data.PendingRegistration
 import com.pulscen.app.data.PriceFetcher
 import com.pulscen.app.data.PricePoint
 import com.pulscen.app.data.Product
+import com.pulscen.app.data.SupabaseAuth
+import com.pulscen.app.data.SyncOutcome
 import com.pulscen.app.data.UserBundle
 import com.pulscen.app.update.ApkVerifier
 import com.pulscen.app.update.GitHubRelease
@@ -20,6 +21,8 @@ import com.pulscen.app.update.GitHubUpdate
 import com.pulscen.app.update.UpdateState
 import com.pulscen.app.work.WorkScheduler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +54,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val bundle: StateFlow<UserBundle?> = repository.bundle
 
+    private val _restoring = MutableStateFlow(true)
+    val restoring: StateFlow<Boolean> = _restoring.asStateFlow()
+
     private val _screen = MutableStateFlow<Screen>(Screen.Auth)
     val screen: StateFlow<Screen> = _screen.asStateFlow()
 
@@ -60,8 +66,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _authError = MutableStateFlow<String?>(null)
     val authError: StateFlow<String?> = _authError.asStateFlow()
 
-    private val _pending = MutableStateFlow<PendingRegistration?>(null)
-    val pending: StateFlow<PendingRegistration?> = _pending.asStateFlow()
+    private val _verifyNotice = MutableStateFlow<String?>(null)
+    val verifyNotice: StateFlow<String?> = _verifyNotice.asStateFlow()
+
+    private val _pending = MutableStateFlow<com.pulscen.app.data.PendingRegistration?>(null)
+    val pending: StateFlow<com.pulscen.app.data.PendingRegistration?> = _pending.asStateFlow()
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()
@@ -93,18 +102,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
 
     val siteUrl: String get() = prefs.load().pagesUrl
-    val tokenConfigured: Boolean get() = prefs.load().token.isNotBlank()
-    val hasCustomToken: Boolean get() = prefs.load().hasCustomToken
+    val emailAuthConfigured: Boolean get() = SupabaseAuth.isConfigured
 
     private val priceFetcher = PriceFetcher()
+    private var autoSyncJob: Job? = null
 
     init {
-        if (repository.restoreSession()) {
-            _screen.value = Screen.Home
-            afterLogin()
-        } else {
-            _pending.value = store.pending()
-            if (_pending.value != null) _screen.value = Screen.Verify
+        viewModelScope.launch {
+            val restored = runCatching { repository.restoreSession() }.getOrDefault(false)
+            if (restored) {
+                _screen.value = Screen.Home
+                afterLogin()
+            } else {
+                val pending = store.pending()
+                _pending.value = pending
+                if (pending != null) _screen.value = Screen.Verify
+            }
+            _restoring.value = false
         }
     }
 
@@ -119,6 +133,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _authLoading.value = false
             if (error == null) {
                 _pending.value = null
+                _verifyNotice.value = null
                 _screen.value = Screen.Home
                 WorkScheduler.schedule(getApplication())
                 afterLogin()
@@ -136,8 +151,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val error = container.authManager.register(email, password, confirm)
             _authLoading.value = false
             if (error == null) {
-                _pending.value = store.pending()
-                _screen.value = Screen.Verify
+                val pending = store.pending()
+                if (pending != null) {
+                    _pending.value = pending
+                    _verifyNotice.value = null
+                    _screen.value = Screen.Verify
+                } else {
+                    _pending.value = null
+                    _screen.value = Screen.Home
+                    WorkScheduler.schedule(getApplication())
+                    afterLogin()
+                }
             } else {
                 _authError.value = error
             }
@@ -153,6 +177,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _authLoading.value = false
             if (error == null) {
                 _pending.value = null
+                _verifyNotice.value = null
                 _screen.value = Screen.Home
                 WorkScheduler.schedule(getApplication())
                 afterLogin()
@@ -163,24 +188,46 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun resendCode() {
-        _authError.value = container.authManager.resendCode()
-        _pending.value = store.pending()
-        if (_authError.value == null) _message.value = "Код обновлён"
+        if (_authLoading.value) return
+        _authLoading.value = true
+        _authError.value = null
+        viewModelScope.launch {
+            val error = container.authManager.resendCode()
+            _authLoading.value = false
+            _pending.value = store.pending()
+            _authError.value = error
+            if (error == null) {
+                _verifyNotice.value = if (_pending.value?.viaEmail == true) {
+                    "Код отправлен на email"
+                } else {
+                    "Код обновлён"
+                }
+            }
+        }
+    }
+
+    fun consumeVerifyNotice() {
+        _verifyNotice.value = null
     }
 
     fun cancelVerification() {
         container.authManager.cancelPending()
         _pending.value = null
         _authError.value = null
+        _verifyNotice.value = null
         _screen.value = Screen.Auth
     }
 
     fun logout() {
-        container.authManager.logout()
-        _screen.value = Screen.Auth
-        _pending.value = null
-        _message.value = null
-        _authError.value = null
+        viewModelScope.launch {
+            container.authManager.logout()
+            _screen.value = Screen.Auth
+            _pending.value = null
+            _message.value = null
+            _authError.value = null
+            _verifyNotice.value = null
+            _sync.value = SyncUi()
+        }
     }
 
     fun clearAuthError() {
@@ -197,14 +244,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun changePassword(current: String, newPassword: String, confirm: String) {
+        viewModelScope.launch {
+            val error = container.authManager.changePassword(current, newPassword, confirm)
+            _message.value = error ?: "Пароль изменён"
+            if (error == null) syncIfEnabled()
+        }
+    }
+
     fun setAutoSync(enabled: Boolean) {
         store.setAutoSync(enabled)
         autoSync.value = enabled
-    }
-
-    fun saveToken(token: String) {
-        prefs.saveToken(token)
-        _message.value = if (token.isBlank()) "Пользовательский токен удалён" else "Токен сохранён"
+        if (!enabled) autoSyncJob?.cancel()
     }
 
     // ---------- Товары ----------
@@ -252,13 +303,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _message.value = "Товар добавлен"
                 _screen.value = Screen.ProductDetails(product.id)
                 syncIfEnabled()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 val message = error.message ?: "Не удалось получить цену"
                 if (manualTitle != null && manualPrice != null) {
                     if (manualTitle.isBlank() || manualPrice <= 0.0) {
                         _addError.value = "Введите название и цену"
                     } else {
-                        addProductManual(normalized, manualTitle, manualPrice)
+                        addProductManualNow(normalized, manualTitle, manualPrice)
                     }
                 } else {
                     _addError.value = message
@@ -270,6 +323,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addProductManual(url: String, title: String, price: Double) {
+        viewModelScope.launch { addProductManualNow(url, title, price) }
+    }
+
+    private suspend fun addProductManualNow(url: String, title: String, price: Double) {
         val normalized = url.trim()
         if (normalized.isBlank() || !normalized.startsWith("https://", ignoreCase = true)) {
             _addError.value = "Вставьте корректную ссылку"
@@ -281,6 +338,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (price <= 0.0 || price >= 1_000_000_000.0) {
             _addError.value = "Введите корректную цену"
+            return
+        }
+        val current = repository.bundle.value
+        if (current != null && current.products.any { it.url.trim() == normalized }) {
+            _addError.value = "Этот товар уже отслеживается"
             return
         }
         val marketplace = Marketplace.detect(normalized)
@@ -316,15 +378,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteProduct(id: String) {
-        repository.update { bundle ->
-            bundle.copy(
-                products = bundle.products.filterNot { it.id == id },
-                deletedIds = bundle.deletedIds + DeletedProduct(id)
-            )
+        viewModelScope.launch {
+            repository.update { bundle ->
+                bundle.copy(
+                    products = bundle.products.filterNot { it.id == id },
+                    deletedIds = bundle.deletedIds + DeletedProduct(id)
+                )
+            }
+            _screen.value = Screen.Home
+            _message.value = "Товар удалён"
+            syncIfEnabled()
         }
-        _screen.value = Screen.Home
-        _message.value = "Товар удалён"
-        syncIfEnabled()
     }
 
     fun refreshAll() {
@@ -364,9 +428,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setManualPrice(id: String, price: Double) {
-        val error = container.priceRefresher.setManualPrice(id, price)
-        _message.value = error ?: "Цена записана"
-        if (error == null) syncIfEnabled()
+        viewModelScope.launch {
+            val error = container.priceRefresher.setManualPrice(id, price)
+            _message.value = error ?: "Цена записана"
+            if (error == null) syncIfEnabled()
+        }
     }
 
     // ---------- Синхронизация ----------
@@ -376,39 +442,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _sync.value = _sync.value.copy(running = true)
         viewModelScope.launch {
             val outcome = container.syncManager.sync()
-            _sync.value = SyncUi(
-                running = false,
-                message = outcome.message,
-                success = outcome.success,
-                lastSync = store.lastSync()
-            )
+            updateSyncUi(outcome)
             _message.value = outcome.message
         }
     }
 
+    private fun updateSyncUi(outcome: SyncOutcome) {
+        _sync.value = SyncUi(
+            running = false,
+            message = outcome.message,
+            success = outcome.success,
+            lastSync = store.lastSync()
+        )
+    }
+
     private fun syncIfEnabled() {
-        if (!autoSync.value || !prefs.load().isConfigured) return
-        viewModelScope.launch {
-            val outcome = container.syncManager.push()
-            _sync.value = SyncUi(
-                running = false,
-                message = outcome.message,
-                success = outcome.success,
-                lastSync = store.lastSync()
-            )
+        if (!autoSync.value || !SupabaseAuth.isConfigured) return
+        autoSyncJob?.cancel()
+        autoSyncJob = viewModelScope.launch {
+            delay(AUTO_SYNC_DEBOUNCE_MS)
+            if (_sync.value.running) return@launch
+            _sync.value = _sync.value.copy(running = true)
+            val outcome = container.syncManager.sync()
+            updateSyncUi(outcome)
         }
     }
 
     private fun afterLogin() {
         viewModelScope.launch {
-            if (autoSync.value && prefs.load().isConfigured) {
+            if (autoSync.value && SupabaseAuth.isConfigured && repository.session != null) {
                 val pull = container.syncManager.pullAndMerge()
-                _sync.value = SyncUi(
-                    running = false,
-                    message = pull.message,
-                    success = pull.success,
-                    lastSync = store.lastSync()
-                )
+                updateSyncUi(pull)
             }
             val stale = repository.bundle.value?.products?.any {
                 Dates.isOlderThanHours(it.lastCheckedAt, 6)
@@ -417,8 +481,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _refreshing.value = true
                 try {
                     val summary = container.priceRefresher.refreshAll()
-                    if (summary.failed == 0 && summary.checked > 0 && autoSync.value) {
-                        container.syncManager.push()
+                    if (summary.failed == 0 && summary.checked > 0 &&
+                        autoSync.value && SupabaseAuth.isConfigured
+                    ) {
+                        val out = container.syncManager.push()
+                        updateSyncUi(out)
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -482,10 +549,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         url = url,
                         target = target,
                         expectedSize = release.apkSize,
-                        currentVersion = currentVersion
-                    ) { percent ->
-                        _updateState.value = UpdateState.Downloading(release.version, percent)
-                    }
+                        currentVersion = currentVersion,
+                        expectedSha256 = release.apkDigest,
+                        onProgress = { percent ->
+                            val state = _updateState.value
+                            if (state is UpdateState.Downloading && state.percent != percent) {
+                                _updateState.value = UpdateState.Downloading(release.version, percent)
+                            }
+                        }
+                    )
                     val archiveVersion = ApkVerifier.versionName(app, target)
                     if (!ApkVerifier.isSameApp(app, target) || archiveVersion != release.version) {
                         target.delete()
@@ -528,6 +600,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun consumeReadyUpdate() {
         if (_updateState.value is UpdateState.Ready) _updateState.value = UpdateState.Idle
+    }
+
+    companion object {
+        private const val AUTO_SYNC_DEBOUNCE_MS = 1200L
     }
 }
 
